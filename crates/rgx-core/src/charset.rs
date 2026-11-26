@@ -26,11 +26,11 @@
 //!
 //! **What is here.** The single-byte encodings that dominate real mail and
 //! real HTML, and the multi-byte CJK ones -- Shift_JIS, EUC-JP, Big5,
-//! EUC-KR and GB18030 -- whose tables are thousands of entries each and
-//! are generated from the reference implementation by
-//! `scripts/gen_charset_mb_tables.py` and `scripts/gen_charset_tables.py`.
-//! A file in one of them is read in the characters it was written in, and
-//! a search for one of them finds it.
+//! EUC-KR and GB18030 (which also answers to the GBK and GB2312 labels) --
+//! whose tables are thousands of entries each and are generated from the
+//! reference implementation by `scripts/gen_charset_mb_tables.py` and
+//! `scripts/gen_charset_tables.py`. A file in one of them is read in the
+//! characters it was written in, and a search for one of them finds it.
 //!
 //! Two of them are *stateful*: ISO-2022-JP and UTF-7 declare what they
 //! mean as the stream goes, so the bytes after an escape sequence are read
@@ -410,6 +410,15 @@ const ALIASES: &[(&str, Charset)] = &[
         "gb180302005",
         Charset::MultiByte(&charset_mb_table::GB18030),
     ),
+    // GB2312 and GBK are the earlier, smaller standards, and they are not
+    // a different layout: every character they define sits at the same
+    // position in GB18030, so one table reads all three. A GBK file that
+    // used a byte neither of the older standards defines is a file that
+    // only GB18030 could have written, and reading it as GB18030 is the
+    // answer the WHATWG encoding standard gives these labels too.
+    ("gbk", Charset::MultiByte(&charset_mb_table::GB18030)),
+    ("gb2312", Charset::MultiByte(&charset_mb_table::GB18030)),
+    ("cp936", Charset::MultiByte(&charset_mb_table::GB18030)),
 ];
 
 /// Normalise a charset name: lower case, and only letters and digits left.
@@ -1113,6 +1122,19 @@ mod tests {
         assert_eq!(lookup("ebcdic"), None);
         assert_eq!(lookup(""), None);
         assert!(decode_named("ebcdic", b"x").is_none());
+    }
+
+    /// GB2312, GBK and GB18030 are one layout, so the older labels must
+    /// reach the newer table and decode the older bytes with it.
+    #[test]
+    fn the_gbk_labels_reach_the_gb18030_table() {
+        let gb = Charset::MultiByte(&charset_mb_table::GB18030);
+        for label in ["gbk", "GBK", "gb2312", "GB2312", "cp936", "CP-936"] {
+            assert_eq!(lookup(label), Some(gb), "label {label}");
+        }
+        // 0xD6D0 and 0xCEC4 are GBK's bytes for U+4E2D and U+6587.
+        let out = decode_named("gbk", b"\xd6\xd0\xce\xc4").expect("gbk is a known name");
+        assert_eq!(utf8(&out), "\u{4e2d}\u{6587}");
     }
 
     #[test]

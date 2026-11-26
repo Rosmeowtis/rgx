@@ -757,7 +757,9 @@ unsearchable is worse than one that is documented as such.
   tables generated from the reference implementation. The multi-byte CJK
   encodings are in as well: Shift_JIS, EUC-JP (with the three-byte
   JIS X 0212), Big5, EUC-KR, and GB18030 with its four-byte form, the
-  extension to the Unicode planes. Their high half is a *pair* of bytes, and
+  extension to the Unicode planes. GBK, GB2312 and cp936 are the same
+  layout as GB18030's two-byte half, so those labels reach the same table.
+  Their high half is a *pair* of bytes, and
   reading them one at a time does not read them differently — it reads them
   wrongly — so a file in one of them now answers in the characters it was
   written in: a search for こんにちは finds こんにちは. The single-byte
