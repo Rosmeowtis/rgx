@@ -375,9 +375,17 @@ fn sheet_cells(xml: &[u8], strings: &[String]) -> Vec<Cell> {
     let mut cells = Vec::new();
     let mut i = 0usize;
     while cells.len() < 100_000 {
-        // find next cell start: "<c " or "<c>"
+        // Find the next cell start: "<c " or "<c>". The bare form is bounded
+        // by the next "<c " rather than by the end of the part: a sheet whose
+        // cells are all written "<c r=...>" has no "<c>" at all, so an
+        // unbounded search rescans the rest of the part once per cell. That
+        // is quadratic in the cell count — 1 MiB of sheet held 35,620 cells
+        // and took 809 ms, while the same 1 MiB in 3,530 cells took 66 ms.
         let a = find_sub(xml, i, b"<c ");
-        let b = find_sub(xml, i, b"<c>");
+        let b = match a {
+            Some(at) => find_sub(&xml[..at], i, b"<c>"),
+            None => find_sub(xml, i, b"<c>"),
+        };
         let start = match (a, b) {
             (Some(x), Some(y)) => x.min(y),
             (Some(x), None) | (None, Some(x)) => x,
@@ -1113,6 +1121,28 @@ mod tests {
         assert!(out.contains("A1: grid_3"), "{out}");
         assert!(out.contains("B1: ZIRCALOY"), "{out}");
         assert!(out.contains("A2: 42"), "{out}");
+    }
+
+    /// A cell may also be written as a bare `<c>`, with no attributes. The
+    /// scan takes whichever spelling comes first, and the bare form's search
+    /// is now bounded by the next `<c ` — so a sheet that mixes the two must
+    /// still yield both, in document order. This is the case that would be
+    /// lost if the bound were off by one.
+    #[cfg(feature = "office")]
+    #[test]
+    fn xlsx_reads_a_bare_cell_and_an_attributed_one_in_order() {
+        let sheet = br#"<?xml version="1.0"?><worksheet><sheetData>
+            <row r="1"><c><v>7</v></c><c r="B1"><v>8</v></c></row>
+            </sheetData></worksheet>"#;
+        let zip = build_zip(&[("xl/worksheets/sheet1.xml", sheet)]);
+        let out = locked(|| text_of(Office.extract(&zip, "t.xlsx").unwrap()));
+        let bare = out
+            .find("?: 7")
+            .unwrap_or_else(|| panic!("bare cell lost: {out}"));
+        let named = out
+            .find("B1: 8")
+            .unwrap_or_else(|| panic!("cell lost: {out}"));
+        assert!(bare < named, "document order: {out}");
     }
 
     /// `.vsdx` is a ZIP of page XML, and the Vsdx arm of `part_matches`
