@@ -89,8 +89,14 @@ outside the crate.
 - The XML → text pass is byte-level with no XML stack, so a malformed part
   degrades gracefully instead of failing the document.
 - The `Office` adapter's parts are bounded: at most `MAX_PART` (8 MiB) per
-  XML part and at most `MAX_OUT` (16 MiB) of total extracted text; the loop
-  stops when the next section would cross the total.
+  XML part and at most `MAX_OUT` (16 MiB) of total extracted text; the part
+  loop stops when the next section would cross the total. A worksheet is
+  written out a cell at a time instead of as one section, so a sheet that
+  crosses the total still answers with the cells before the stop and says so
+  (`CELL_TRUNCATION_NOTE`) rather than being declined whole — and there is no
+  bound on the number of cells: a count of cells dropped the tail of a sheet
+  that fits `MAX_PART`, silently, and counted only the cells that held a
+  value.
 - The zip is read under the archive crate's shared producer budget
   (`budget::MemberSink`), so a document is capped by `-M` /
   `RGX_MAX_MEMBER_BYTES` like every other container, and the truncation note

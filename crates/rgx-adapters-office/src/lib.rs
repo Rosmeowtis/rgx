@@ -69,6 +69,13 @@ const MAX_PART: usize = 8 << 20; // per XML part
 #[cfg(feature = "office")]
 const MAX_OUT: usize = 16 << 20; // total extracted text
 
+/// Said aloud when `MAX_OUT` stops a worksheet mid-sheet. The cells past the
+/// stop are in the file and not in the answer, and a silent stop reads as
+/// "that cell is not in the document".
+#[cfg(feature = "office")]
+const CELL_TRUNCATION_NOTE: &str =
+    "[rgx: worksheet cells stopped at the 16 MiB text limit; later cells were not extracted]\n";
+
 pub fn adapters() -> Vec<Box<dyn Adapter>> {
     vec![
         #[cfg(feature = "office")]
@@ -374,7 +381,11 @@ fn sheet_cells(xml: &[u8], strings: &[String]) -> Vec<Cell> {
     // faster than the formatter path.
     let mut cells = Vec::new();
     let mut i = 0usize;
-    while cells.len() < 100_000 {
+    // Bounded by the part itself (`MAX_PART`) and the `<c>` scan being linear:
+    // a count of cells was the wrong bound twice over — it dropped the tail of
+    // a sheet that fits, and it counted only cells that held a value, so a part
+    // full of empty `<c>` elements ran past it anyway.
+    loop {
         // Find the next cell start: "<c " or "<c>". The bare form is bounded
         // by the next "<c " rather than by the end of the part: a sheet whose
         // cells are all written "<c r=...>" has no "<c>" at all, so an
@@ -735,6 +746,7 @@ impl Adapter for Office {
         let notice = truncation_note(&parts);
         let mut out = String::new();
         let mut emitted = 0usize;
+        let mut capped = false;
 
         if kind == Kind::Xlsx {
             let strings_xml = parts
@@ -747,21 +759,30 @@ impl Adapter for Office {
                 if !part_matches(kind, name) {
                     continue;
                 }
-                let section = if name.len() >= "xl/worksheets/".len()
+                // A worksheet is written out a cell at a time. Held back in a
+                // section string it had to fit `MAX_OUT` in one piece, and a
+                // sheet that did not was dropped whole — `emitted` stayed zero
+                // and the file was declined, so the sheets with the most in
+                // them were the ones that answered with nothing.
+                if name.len() >= "xl/worksheets/".len()
                     && name.as_bytes()[..14].eq_ignore_ascii_case(b"xl/worksheets/")
                 {
-                    let mut s = format!("=== {name} ===\n");
+                    let _ = writeln!(out, "=== {name} ===");
                     for cell in sheet_cells(bytes, &strings) {
-                        let _ = writeln!(s, "{}: {}", cell.reference, cell.value);
+                        if out.len() >= MAX_OUT {
+                            capped = true;
+                            break;
+                        }
+                        let _ = writeln!(out, "{}: {}", cell.reference, cell.value);
                     }
-                    s
-                } else {
-                    let text = xml_to_text(bytes);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    format!("=== {name} ===\n{text}\n")
-                };
+                    emitted += 1;
+                    continue;
+                }
+                let text = xml_to_text(bytes);
+                if text.is_empty() {
+                    continue;
+                }
+                let section = format!("=== {name} ===\n{text}\n");
                 if out.len() + section.len() > MAX_OUT {
                     break;
                 }
@@ -804,6 +825,9 @@ impl Adapter for Office {
         // it.
         if let Some(text) = notice {
             out.insert_str(0, &text);
+        }
+        if capped {
+            out.insert_str(0, CELL_TRUNCATION_NOTE);
         }
         Ok(Outcome::Text(out.into_bytes()))
     }
@@ -1143,6 +1167,74 @@ mod tests {
             .find("B1: 8")
             .unwrap_or_else(|| panic!("cell lost: {out}"));
         assert!(bare < named, "document order: {out}");
+    }
+
+    /// The sheet's tail is a match too. A bound on the number of cells made
+    /// every cell past it invisible — no error, no note, just "not in the
+    /// document" — and a sheet of this size (about 7.8 MiB of XML, inside
+    /// `MAX_PART`) is what an ordinary data dump looks like.
+    #[cfg(feature = "office")]
+    #[test]
+    fn xlsx_keeps_the_tail_of_a_large_sheet() {
+        let mut sheet = String::with_capacity(8 << 20);
+        sheet.push_str("<?xml version=\"1.0\"?><worksheet><sheetData>");
+        for i in 1..=150_000 {
+            if i == 150_000 {
+                let _ = write!(
+                    sheet,
+                    "<row r=\"{i}\"><c r=\"A{i}\" t=\"inlineStr\"><is><t>ZIRCALOY-DEEP</t></is></c></row>"
+                );
+            } else {
+                let _ = write!(sheet, "<row r=\"{i}\"><c r=\"A{i}\"><v>{i}</v></c></row>");
+            }
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        assert!(sheet.len() < MAX_PART, "the fixture must fit the part cap");
+        let zip = build_zip(&[("xl/worksheets/sheet1.xml", sheet.as_bytes())]);
+        let out = locked(|| text_of(Office.extract(&zip, "t.xlsx").unwrap()));
+        assert!(out.contains("A150000: ZIRCALOY-DEEP"), "the tail is lost");
+    }
+
+    /// `MAX_OUT` stops a sheet, and a stopped sheet must still be answered:
+    /// built as one section string, a sheet over the limit tripped the check
+    /// with nothing emitted yet, `emitted` stayed zero and the whole file was
+    /// declined — the biggest spreadsheets answered with nothing at all. The
+    /// stop is now inside the cell loop, so the cells before it are searched
+    /// and the stop is said aloud.
+    #[cfg(feature = "office")]
+    #[test]
+    fn xlsx_answers_and_says_so_when_the_text_cap_stops_a_sheet() {
+        let value = format!("ZIRCALOY_LONG_{}", "x".repeat(136));
+        let ss = format!("<?xml version=\"1.0\"?><sst><si><t>{value}</t></si></sst>");
+        let mut sheet = String::with_capacity(8 << 20);
+        sheet.push_str("<?xml version=\"1.0\"?><worksheet><sheetData>");
+        for i in 1..=120_000 {
+            let _ = write!(
+                sheet,
+                "<row r=\"{i}\"><c r=\"A{i}\" t=\"s\"><v>0</v></c></row>"
+            );
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        assert!(sheet.len() < MAX_PART, "the fixture must fit the part cap");
+        let zip = build_zip(&[
+            ("xl/sharedStrings.xml", ss.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ]);
+        let out = locked(|| text_of(Office.extract(&zip, "t.xlsx").unwrap()));
+        assert!(
+            out.contains("A1: ZIRCALOY_LONG_"),
+            "a sheet over the text cap must still be answered: {}",
+            &out[..200.min(out.len())]
+        );
+        assert!(
+            out.contains(CELL_TRUNCATION_NOTE.trim()),
+            "the stop must be said aloud: {}",
+            &out[..200.min(out.len())]
+        );
+        assert!(
+            !out.contains("A120000:"),
+            "the cells past the stop are not read, and must not be claimed"
+        );
     }
 
     /// `.vsdx` is a ZIP of page XML, and the Vsdx arm of `part_matches`
