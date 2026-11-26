@@ -3761,7 +3761,9 @@ fn float_text(x: f64) -> String {
         return format!("{x}");
     }
     let a = x.abs();
-    if a != 0.0 && (a >= 1e16 || a < 1e-4) {
+    // NaN and the infinities left above, so this range test is total: no
+    // comparison here can be false for both ends.
+    if a != 0.0 && !(1e-4..1e16).contains(&a) {
         format!("{x:e}")
     } else {
         format!("{x}")
